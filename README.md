@@ -81,7 +81,7 @@ rtt min/avg/max/mdev = 0.166/0.194/0.224/0.023 ms
 
 ### C test
 
-We ran `hello` on the board and got `hello chat` in Minicom.
+We wrote a simple "hello world" program and ran it on the board, as a first simple test.
 
 ```text
 root@de10-yz:~# cat hello.c
