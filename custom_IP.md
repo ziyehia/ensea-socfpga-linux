@@ -1,33 +1,29 @@
-# TP3 — Custom FPGA IP
+# TP3 — Custom FPGA IP and Interrupts
 
-The DE10-Nano combines an ARM processor subsystem (HPS) with programmable FPGA logic. Before adding a custom peripheral, we prepared Linux to use the bridges between the HPS and the FPGA. The lightweight HPS-to-FPGA bridge is the path we will use to reach the control registers of the custom IP from Linux. [TP3 instructions](https://github.com/lfiack/ENSEA_3ESE_socfpga_public/blob/main/tp/tp3.md#activer-les-bridges-fpga)
+In this lab, we configured the Cyclone V FPGA from the microSD card at boot, enabled the HPS–FPGA bridges in Linux, integrated a custom Avalon-MM LED peripheral into the GHRD, and wrote two platform drivers: one for the custom LED IP and one to count push-button interrupts from `button_pio` ([TP3 instructions](https://github.com/lfiack/ENSEA_3ESE_socfpga_public/blob/main/tp/tp3.md)).
 
-## Building the first FPGA bitstream
+## 1. First FPGA bitstream (`blink`)
 
-We built the `blink` design for the Cyclone V 5CSEBA6U23I7 and converted the Quartus programming file to `blink.rbf`. The VHDL rotates a single lit LED through all eight outputs. With the 50 MHz clock, it advances about every 0.2 seconds. Pressing KEY0 resets the pattern to LED0. The bootloader looks for the bitstream as `soc_system.rbf` on the microSD boot partition.
+We created a Quartus project for the Cyclone V `5CSEBA6U23I7` with the provided `blink` VHDL entity, assigned the clock, key, and LED pins in `blink.qsf`, compiled the design, and converted the `.sof` to `blink.rbf`.
 
-## Enabling the FPGA bridges
+The VHDL rotates a single lit LED across all 8 FPGA LEDs every `10,000,000` cycles (~0.2 s at 50 MHz), and `KEY0` resets the pattern back to `LED0`. Because U-Boot was configured in TP1 to load `soc_system.rbf` from the FAT boot partition, we copied `blink.rbf` as `/mnt/soc_system.rbf` on `/dev/mmcblk0p1` and rebooted to verify automatic FPGA configuration.
 
-The four bridge nodes are originally defined under `/soc` in `arch/arm/boot/dts/intel/socfpga/socfpga.dtsi`. The board file, `socfpga_cyclone5_de0_nano_soc.dts`, includes `socfpga_cyclone5.dtsi`, which in turn includes `socfpga.dtsi`.
+## 2. Enabling the FPGA bridges
 
-| Label | Node in `socfpga.dtsi` | Connection |
+Before accessing FPGA peripherals from Linux, we enabled the four HPS–FPGA bridges in the board device tree.
+
+The four bridge nodes are initially defined under `/soc` in `arch/arm/boot/dts/intel/socfpga/socfpga.dtsi` (included by `socfpga_cyclone5_de0_nano_soc.dts` via `socfpga_cyclone5.dtsi`):
+
+| Label | Node in `socfpga.dtsi` | Bridge |
 | --- | --- | --- |
-| `fpga_bridge0` | `fpga_bridge@ff400000` | Lightweight HPS to FPGA |
-| `fpga_bridge1` | `fpga_bridge@ff500000` | HPS to FPGA |
-| `fpga_bridge2` | `fpga-bridge@ff600000` | FPGA to HPS |
-| `fpga_bridge3` | `fpga-bridge@ffc25080` | FPGA to SDRAM |
+| `fpga_bridge0` | `fpga_bridge@ff400000` | Lightweight HPS-to-FPGA (`lwhps2fpga`) |
+| `fpga_bridge1` | `fpga_bridge@ff500000` | HPS-to-FPGA (`hps2fpga`) |
+| `fpga_bridge2` | `fpga-bridge@ff600000` | FPGA-to-HPS (`fpga2hps`) |
+| `fpga_bridge3` | `fpga-bridge@ffc25080` | FPGA-to-SDRAM (`fpga2sdram`) |
 
-We saved the original board DTS as `socfpga_cyclone5_de0_nano_soc_orig.dts`. At the end of the board DTS, we referenced each existing node by its label and set `status = "okay"` and `bridge-enable = <1>`. The first property makes the node available to Linux. The second asks its driver to enable the bridge when it initializes. The registers, clocks, and resets still come from the shared definitions. [Linux FPGA bridge documentation](https://docs.kernel.org/driver-api/fpga/fpga-bridge.html)
+We backed up `socfpga_cyclone5_de0_nano_soc.dts` as `socfpga_cyclone5_de0_nano_soc_orig.dts` and appended overrides for `&fpga_bridge0` through `&fpga_bridge3` setting `status = "okay"` and `bridge-enable = <1>` (keeping all register, clock, and reset definitions from `socfpga.dtsi`).
 
-### Build and verification
-
-On the host PC, we built the DTB with `make ARCH=arm dtbs` using the ARM cross-compiler. We decompiled the resulting DTB and checked that all four bridge nodes contain `status = "okay"` and `bridge-enable = <1>`.
-
-We transferred the DTB to the board over SSH, mounted the microSD boot partition (`/dev/mmcblk0p1`) and saved its previous DTB as `socfpga_cyclone5_de0_nano_soc_orig.dtb`. We checked that `extlinux.conf` pointed to `../socfpga_cyclone5_de0_nano_soc.dtb`, installed the new file at that location and verified its SHA-256 hash against the host copy. We then unmounted the partition and rebooted the board.
-
-### Results on the board
-
-After the reboot, we read the state files under `/sys/class/fpga_bridge/` and matched each state with its bridge name.
+We compiled the DTB with `make ARCH=arm dtbs`, backed up the previous DTB on `/dev/mmcblk0p1`, installed the new `socfpga_cyclone5_de0_nano_soc.dtb`, and rebooted. After reboot, checking `/sys/class/fpga_bridge/*/state` confirmed all four bridges were active:
 
 ```text
 br0 (lwhps2fpga): enabled
@@ -36,28 +32,24 @@ br2 (fpga2hps): enabled
 br3 (fpga2sdram): enabled
 ```
 
-The kernel log also reported that it enabled each bridge during startup. This confirmed that Linux had applied the board-specific settings in the new DTB.
+## 3. Integrating `custom_leds` into the GHRD
 
-## Testing the custom LED bitstream
+Starting from the DE10-Nano GHRD, we opened `soc_system.qsys` in Platform Designer, removed `led_pio`, created our custom Avalon-MM slave component `custom_leds` from `custom_leds.vhd`, and connected it to the lightweight HPS-to-FPGA bridge. Register 0 stores the lower 8 bits on write and returns them (zero-extended to 32 bits) on read. In the top-level Verilog (`DE10_NANO_SoC_GHRD.v`), we connected `.custom_leds_0_leds_new_signal(custom_leds_out)` to an 8-bit wire, then routed `custom_leds_out[6:0]` to `fpga_led_internal[6:0]` and `LED[7:1]`, leaving `LED[0]` driven independently by the heartbeat logic.
 
-We replaced the reference design's LED PIO with our `custom_leds` Avalon-MM peripheral. A write to register zero stores the low eight bits, and a read returns those bits with zeros in the upper 24 bits. The top-level Verilog routes bits 0 through 6 to FPGA LED1 through LED7 and drives LED0 separately.
+After compiling the Quartus project, converting to `.rbf`, and installing it as `soc_system.rbf`, FPGA `LED0` blinked on reboot.
 
-We compiled the Quartus project, converted the `.sof` to an `.rbf`, and installed it as `soc_system.rbf` on the microSD boot partition. After reboot, FPGA LED0 blinked.
+Looking at `DE10_NANO_SoC_GHRD.v`, that heartbeat blink comes from the `always` block starting at line 253: a counter clocked by `fpga_clk_50` counts up to `24,999,999` (25 million cycles = 0.5 s at 50 MHz), resets to 0, and toggles `led_level` (1 s full period). Line 267 (`assign LED[0] = led_level;`) routes that signal directly to `LED0`, while `fpga_led_internal[6:0]` drives `LED[7:1]`.
 
-The blink comes from the `always` block near the end of `DE10_NANO_SoC_GHRD.v`, starting at line 253. The counter runs on `fpga_clk_50`. When it reaches `24,999,999`, it resets to zero and inverts `led_level`. That is 25 million cycles per change of state, or 0.5 seconds at 50 MHz, so a full blink cycle takes 1 second. At line 267, `assign LED[0] = led_level;` connects that signal to LED0.
+## 4. Quick test from Linux (`blink_leds.c`)
 
-## Testing the custom IP from Linux
-
-Once the bitstream was running, we tested whether a program on the HPS could write to the custom LED IP. On the PC, we set `QUARTUS_ROOTDIR` to our Quartus Prime Lite installation and used its `sopc-create-header-files` tool. In `DE10_NANO_SoC_GHRD/`, we ran the following commands.
+To test the IP from user space over `/dev/mem`, we generated `hps_0.h` from `soc_system.sopcinfo`:
 
 ```bash
 sopc-create-header-files soc_system.sopcinfo --single hps_0.h --module hps_0
 cp hps_0.h ../hps_fpga/hps_0.h
 ```
 
-The generated header gives `CUSTOM_LEDS_0_BASE` as `0x0` and `CUSTOM_LEDS_0_SPAN` as 8 bytes. The IP sits at offset zero in the lightweight HPS-to-FPGA window, so its physical base address is `0xFF200000`. The program uses `mmap()` to access that register through `/dev/mem`. Writing `0xFF` sets the output bits and writing `0x00` clears them. On the Rev. E reference design, the lower seven bits drive LED1 through LED7.
-
-We cross-compiled `blink_leds.c` for ARM and copied the executable to `/root/blink_leds` over USB serial. On the board, we ran `/root/blink_leds 3` and read the register while the program was running.
+`hps_0.h` puts `CUSTOM_LEDS_0_BASE` at offset `0x0` (span 8 bytes) inside the lightweight bridge window (`0xFF200000`), so the physical address is `0xFF200000`. We cross-compiled `blink_leds.c`, copied it to the board, and ran `/root/blink_leds 3` while reading back the register:
 
 ```text
 Blinking LEDs 3 times...
@@ -72,13 +64,13 @@ Register transition: 0xff -> 0x00
 Final register: 0x00, transitions: 6
 ```
 
-The three cycles and the final zero confirmed that the HPS could write to the LED register through the lightweight bridge.
+All 3 blink cycles succeeded, confirming the HPS can read and write the custom IP through the lightweight bridge.
 
-## Describing the custom IP in the device tree
+## 5. Describing `custom_leds` in the device tree
 
-We added the device-tree vendor, compatible string and group to `custom_leds_hw.tcl`, then regenerated the Platform Designer HDL with Quartus Prime Lite 24.1. The updated `soc_system.sopcinfo` contains `nca,custom-leds` for the `custom_leds_0` instance.
+We added the `embeddedsw.dts.*` assignments to `custom_leds_hw.tcl` and regenerated the Platform Designer HDL. We then generated the Qsys headers (`qsys_headers/soc_system.h`) with `sopc-create-header-files`, and the intermediate `soc_system.dts` with `sopc2dts` from SoC EDS 20.1.
 
-We generated the Qsys software headers in `qsys_headers/`. They place the custom IP at `0xff200000`, with an 8-byte register window. The same file reports these other lightweight bridge peripherals:
+The lightweight bridge peripherals reported in `qsys_headers/soc_system.h` are:
 
 | Peripheral | Base address | Span |
 | --- | ---: | ---: |
@@ -89,7 +81,7 @@ We generated the Qsys software headers in `qsys_headers/`. They place the custom
 | `BUTTON_PIO` | `0xff205000` | 16 bytes |
 | `ILC` | `0xff230000` | 256 bytes |
 
-We installed SoC EDS Standard Edition 20.1 and ran the lab's `sopc2dts` command from its Embedded Command Shell. The generated `soc_system.dts` describes `custom_leds_0` with `compatible = "nca,custom_leds-1.0", "nca,custom-leds"`, `reg = <0x00000001 0x00000000 0x00000008>` and `clocks = <&clk_0>`. That intermediate tree encodes the address in two cells. For the Linux board tree, we used the ARM physical address from `qsys_headers/soc_system.h` and added the node to `socfpga_cyclone5_de0_nano_soc.dts`, where the board's SoC bus uses one address cell and one size cell.
+In `soc_system.dts`, `sopc2dts` outputs `reg = <0x00000001 0x00000000 0x00000008>` (2 address cells). Since the Linux kernel's `/soc` bus in `socfpga.dtsi` uses 1 address cell and 1 size cell, we used the ARM physical address `0xff200000` from `soc_system.h` and added the node inside `/ { soc { ... }; };` in `socfpga_cyclone5_de0_nano_soc.dts`:
 
 ```dts
 custom_leds_0: leds@ff200000 {
@@ -98,17 +90,11 @@ custom_leds_0: leds@ff200000 {
 };
 ```
 
-We rebuilt the kernel device trees with `make ARCH=arm CROSS_COMPILE=... dtbs`. Decompiling the resulting DTB confirmed this node at `0xff200000` and showed that all four FPGA bridges remained enabled. The compiled file is `emb/linux-socfpga/arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de0_nano_soc.dtb`.
+After rebuilding and installing the DTB and rebooting, the node appeared under `/sys/firmware/devicetree/base/soc/leds@ff200000` with `compatible = "nca,custom-leds"` and `reg = <0xff200000 0x8>`, and all four bridges stayed enabled.
 
-We copied the DTB to the board and verified its SHA-256 checksum against the host copy. On the microSD boot partition, we checked the path in `extlinux.conf`, backed up the previous DTB and verified the checksum of the replacement before rebooting. After reboot, we found the node at `/sys/firmware/devicetree/base/soc/leds@ff200000`. Its `compatible` property was `nca,custom-leds`, and its `reg` property contained the address `0xff200000` and the size `0x8`. All four FPGA bridges reported `enabled`.
+## 6. Linux platform driver (`driver_leds`)
 
-## Building the Linux driver
-
-With the device tree in place, we added a platform driver in `emb/driver_leds/driver_leds.c`. Linux can match it to the FPGA peripheral through the `nca,custom-leds` compatible string. When the driver binds, `leds_probe()` uses `devm_platform_ioremap_resource()` to reserve and map the register range described by `reg`. It writes `0xff` to the first register to turn on FPGA LEDs 1 through 7, then registers `/dev/custom_leds`.
-
-Writing a decimal or hexadecimal value from 0 to 255 to `/dev/custom_leds` updates the LED register. Reading the device returns the last value stored by the driver in hexadecimal, such as `0xaa`. When the driver is removed, it writes zero to the LED register and deregisters the device.
-
-On the host PC, we built the module from the repository root with the same ARM toolchain and kernel tree used for the board.
+We built `emb/driver_leds/driver_leds.c` against the board's `linux-socfpga` tree:
 
 ```bash
 cd emb/driver_leds
@@ -117,29 +103,35 @@ export CROSS_COMPILE="$PWD/../arm-gnu-toolchain-15.2.rel1-x86_64-arm-none-linux-
 make
 ```
 
-The build produced `driver_leds.ko`, which `file` identified as a 32-bit ARM ELF object. On the board, we verified the boot bitstream against the host copy and checked that the FPGA was operating and the lightweight bridge was enabled. Loading the module logged `leds_probe`, bound `ff200000.leds` to the driver, and created `/dev/custom_leds`.
+When loaded, the driver matches `nca,custom-leds`, maps the register range with `devm_platform_ioremap_resource()`, writes `0xff` to turn on FPGA LEDs 1–7, and creates `/dev/custom_leds`. Writing a decimal or hex value (0–255) updates the register, and reading returns the stored value in hex.
+
+On the board, `insmod driver_leds.ko` logged `leds_probe`, bound `ff200000.leds`, and created `/dev/custom_leds`. Testing with two complementary bit patterns worked as expected:
 
 | Value written | Value read back |
 | --- | --- |
 | `0xAA` | `0xaa` |
 | `85` | `0x55` |
 
-These are complementary output patterns. The readbacks confirm the device interface returned both values. After `rmmod driver_leds`, the device disappeared and the kernel logged `leds_remove`.
+On `rmmod driver_leds`, the driver cleared the register, removed `/dev/custom_leds`, and logged `leds_remove`.
 
-## Counting push-button interrupts
+## 7. Push-button interrupt counter (`button_counter`)
 
-The existing `button_pio` captures falling edges from the active-low KEY0 and KEY1 inputs. Its four 32-bit register slots occupy 16 bytes.
+### Hardware and device tree
+
+The GHRD already includes `button_pio`, an input-only Altera PIO wired to the active-low `KEY0` and `KEY1` buttons and configured to capture falling edges. It has four 32-bit registers (16 bytes total):
 
 | Offset | Register | Role |
 | ---: | --- | --- |
 | `0x0` | `data` | Current button levels |
-| `0x4` | `direction` | Unused in this input-only PIO |
-| `0x8` | `interruptmask` | Enables IRQs for the selected buttons |
-| `0xc` | `edgecapture` | Latches falling edges. Writing a 1 clears the corresponding bit. |
+| `0x4` | `direction` | Unused (input-only PIO) |
+| `0x8` | `interruptmask` | Enables IRQs per button bit |
+| `0xc` | `edgecapture` | Latches falling edges; writing `1` to a bit clears it |
 
-In `soc_system.qsys`, `button_pio.irq` connects to line 1 of `hps_0.f2h_irq0` and is also connected to the ILC. The HPS mapping assigns SPI numbers starting at 40 for this bus, so line 1 gives SPI 41. The generated `soc_system.dts` lists the PIO at `0x100005000`, with a size of `0x10` and interrupt specifier `<0 41 1>`. The ARM address map in `qsys_headers/soc_system.h` gives the physical address `0xff205000`, which is the lightweight bridge base plus `0x5000`.
+- **In `soc_system.qsys`**: `button_pio.irq` is connected to line **1** of `hps_0.f2h_irq0` (as well as the `ILC`). Since `f2h_irq0` maps to GIC SPI numbers 40–71, line 1 corresponds to **SPI 41**.
+- **In `soc_system.dts`**: `button_pio` appears with encoded child bus address `0x100005000`, size `0x10`, and `interrupts = <0 41 1>`.
+- **Address in the Linux DTS**: `0xff205000` is **not** literally the same value as `0x100005000` in `soc_system.dts`. In the generated tree, the parent bridge `ranges` entry `<0x00000001 0x00005000 0xff205000 0x00000010>` explicitly maps the two child address cells (`0x1` and register offset `0x5000`) to the ARM physical address `0xff205000` and span `0x10` (matching `qsys_headers/soc_system.h`).
 
-We added the following node to the Linux board device tree and rebuilt the DTB. Decompiling it confirmed both the LED and button nodes.
+We added the node inside `/ { soc { ... }; };` in `socfpga_cyclone5_de0_nano_soc.dts`:
 
 ```dts
 button_counter: buttons@ff205000 {
@@ -149,28 +141,131 @@ button_counter: buttons@ff205000 {
 };
 ```
 
-In `reg`, the first cell is the physical base address and the second is the size in bytes. In `interrupts`, `0` selects SPI, `41` is the SPI number, and `4` selects an active-high level at the GIC. The falling edge happens at the button input. The PIO holds its IRQ output high until the handler clears the captured edge. We used `nca,button-counter` because `altr,pio-1.0` already matches Linux's built-in `gpio-altera` driver.
+- `reg = <0xff205000 0x10>`: physical base address and register span in bytes.
+- `interrupts = <0 41 4>`: `0` = SPI (Shared Peripheral Interrupt), `41` = SPI number, `4` = active-high level trigger at the GIC. Even though the button triggers a falling edge at the pin, `button_pio` holds its IRQ output line high until `edgecapture` is acknowledged, so the GIC sees a level-triggered signal.
+- **Why not `altr,pio-1.0`?** Because the built-in `gpio-altera` driver (`drivers/gpio/gpio-altera.c`) already claims `altr,pio-1.0`. Using our own compatible string (`nca,button-counter`) ensures Linux binds the device to our module instead.
 
-We cross-compiled `button_counter.ko` for ARM. At probe, the driver maps the PIO registers, gets the Linux IRQ number with `platform_get_irq()`, clears stale events, and registers the handler before enabling the two button bits. The handler acknowledges the captured bits and logs one count per handled IRQ. During removal, the driver masks the PIO and waits for any running handler before logging the final count for that device.
+### Driver implementation and board test
 
-### Interrupt questions
+We wrote `emb/button_counter/button_counter.c` from scratch. In `probe()`, it maps the PIO registers, retrieves the virtual Linux IRQ number with `platform_get_irq()`, masks and clears any pending edges, registers the IRQ handler with `devm_request_irq()`, and only then enables `BUTTONS_MASK` (`0x3`) in `PIO_IRQ_MASK`. In `remove()`, it masks the PIO, frees the IRQ (waiting for any running handler to finish), clears `edgecapture`, and logs the final count.
 
-1. Compare the module count with the increase in the sum of the per-CPU counts for `ff205000.buttons` in `/proc/interrupts`, measured over the same interval. We expect them to agree when every delivered IRQ contains a button event. A single handler invocation can report both button bits and still add just one to the count.
-2. A mechanical contact can bounce and produce several falling edges for one press. A hardware filter can wait for the input to stay stable for a set time. A software debouncer can acknowledge each hardware IRQ and accept only one press per button within a short interval, or check the stable state later in deferred work.
-3. If the handler leaves an enabled bit set in `edgecapture`, the IRQ remains high. The GIC can keep calling the handler, flooding the log and making the system unresponsive.
-4. Linux translates the device tree specifier to a Linux IRQ number before the driver requests it. Moving the PIO to line 3 of `f2h_irq0` requires rebuilding the FPGA design and updating the DTS to `interrupts = <0 43 4>`. The C driver still calls `platform_get_irq()`.
-5. `remove()` runs for each bound device when it is detached, while its mapped registers and private count are still available. Module exit unregisters the driver and can trigger several device removals.
+<details>
+<summary>Source for emb/button_counter/button_counter.c</summary>
 
-### Board verification
+```c
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/mod_devicetable.h>
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
 
-We transferred both modules and the updated DTB to the board and matched their SHA-256 checksums against the host copies. We backed up the previous DTB as `socfpga_cyclone5_de0_nano_soc_before_buttons.dtb`, verified that the replacement matched the filename in `extlinux.conf`, checked its checksum on the boot partition, and rebooted.
+#define PIO_IRQ_MASK		0x8
+#define PIO_EDGE_CAPTURE	0xc
+#define BUTTONS_MASK		0x3
 
-After reboot, Linux exposed the live `buttons@ff205000` node with the expected address, size and interrupt specifier. The platform device `ff205000.buttons` had no driver before we loaded the module. After loading, it bound to `button-counter` and the kernel logged `probe OK, irq 49`. Linux reported this as IRQ 49 with GIC interrupt ID 73, which is SPI 41 plus the 32 IDs reserved for SGIs and PPIs. The two CPU counts in `/proc/interrupts` were both zero before pressing the buttons.
+struct button_counter_dev {
+	void __iomem *regs;
+	int irq;
+	unsigned int count;
+};
 
-During the button test, `dmesg` recorded six interrupts with alternating masks `0x2` and `0x1`, confirming that both inputs reached the handler. Immediately before unloading, `/proc/interrupts` showed the following counts:
+static irqreturn_t button_counter_irq(int irq, void *data)
+{
+	struct button_counter_dev *dev = data;
+	u32 edges = ioread32(dev->regs + PIO_EDGE_CAPTURE) & BUTTONS_MASK;
+
+	if (!edges)
+		return IRQ_NONE;
+
+	iowrite32(edges, dev->regs + PIO_EDGE_CAPTURE);
+	dev->count++;
+	pr_info("button_counter: interrupt %u (buttons 0x%x)\n",
+		dev->count, edges);
+	return IRQ_HANDLED;
+}
+
+static int button_counter_probe(struct platform_device *pdev)
+{
+	struct button_counter_dev *dev;
+	int ret;
+
+	dev = devm_kzalloc(&pdev->dev, sizeof(*dev), GFP_KERNEL);
+	if (!dev)
+		return -ENOMEM;
+
+	dev->regs = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(dev->regs))
+		return PTR_ERR(dev->regs);
+
+	dev->irq = platform_get_irq(pdev, 0);
+	if (dev->irq < 0)
+		return dev->irq;
+
+	iowrite32(0, dev->regs + PIO_IRQ_MASK);
+	iowrite32(BUTTONS_MASK, dev->regs + PIO_EDGE_CAPTURE);
+
+	ret = devm_request_irq(&pdev->dev, dev->irq, button_counter_irq, 0,
+			       dev_name(&pdev->dev), dev);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "cannot request IRQ\n");
+
+	platform_set_drvdata(pdev, dev);
+	dev_info(&pdev->dev, "probe OK, irq %d\n", dev->irq);
+	iowrite32(BUTTONS_MASK, dev->regs + PIO_IRQ_MASK);
+	return 0;
+}
+
+static void button_counter_remove(struct platform_device *pdev)
+{
+	struct button_counter_dev *dev = platform_get_drvdata(pdev);
+
+	iowrite32(0, dev->regs + PIO_IRQ_MASK);
+	/* Wait for any running handler before reading its final count. */
+	devm_free_irq(&pdev->dev, dev->irq, dev);
+	iowrite32(BUTTONS_MASK, dev->regs + PIO_EDGE_CAPTURE);
+	dev_info(&pdev->dev, "final interrupt count: %u\n", dev->count);
+}
+
+static const struct of_device_id button_counter_of_match[] = {
+	{ .compatible = "nca,button-counter" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, button_counter_of_match);
+
+static struct platform_driver button_counter_driver = {
+	.probe = button_counter_probe,
+	.remove = button_counter_remove,
+	.driver = {
+		.name = "button-counter",
+		.of_match_table = button_counter_of_match,
+	},
+};
+module_platform_driver(button_counter_driver);
+
+MODULE_DESCRIPTION("DE10-Nano FPGA button interrupt counter");
+MODULE_LICENSE("GPL");
+```
+
+</details>
+
+After installing the updated DTB and rebooting, `ff205000.buttons` appeared under `/sys/bus/platform/devices/` with no driver attached. Loading `button_counter.ko` bound it and logged `probe OK, irq 49` (GIC interrupt ID 73 = 32 reserved SGI/PPI IDs + SPI 41).
+
+During the button test, we recorded six interrupts with alternating `0x2` and `0x1` masks, confirming both inputs reached the handler. Right before unloading, `/proc/interrupts` showed:
 
 ```text
  49:          6          0 GIC-0  73 Level     ff205000.buttons
 ```
 
-After `rmmod button_counter`, the kernel logged `final interrupt count: 6`. The module count matched the increase in the sum of the two CPU counts. The platform device lost its driver link and the IRQ entry disappeared after unloading.
+On `rmmod button_counter`, `dmesg` logged `final interrupt count: 6`, and the IRQ entry disappeared from `/proc/interrupts`.
+
+### Answers to the interrupt questions
+
+1. **Module counter vs `/proc/interrupts`**: They matched exactly — the module logged `final interrupt count: 6`, and `/proc/interrupts` showed `6` on CPU0 and `0` on CPU1 (total 6). They agree as long as every IRQ handled corresponds to a valid button edge (note that if both buttons triggered within the same handler call, it would still increment the counter by 1).
+2. **Multiple counts on a single press (bouncing)**: We did not record an exact count of physical button presses during the test, so this is a general explanation: a mechanical push-button contact can physically bounce for a few milliseconds when pressed, producing several falling edges instead of one clean transition. (Note that our GHRD top-level Verilog already applies about 1 ms of FPGA debounce before `button_pio`.)
+   - *Hardware fix*: add an RC low-pass filter / Schmitt trigger or an FPGA debouncer that waits for the input to stay stable for a fixed duration (e.g., 10–20 ms) before propagating the edge.
+   - *Software fix*: still acknowledge the hardware IRQ immediately, but ignore further events from the same button for a short debounce window (using `jiffies` or a timer / delayed work).
+3. **Forgetting to acknowledge `edgecapture`**: Because the PIO keeps its IRQ line asserted as long as an unmasked bit in `edgecapture` stays at `1`, the GIC immediately re-triggers the handler as soon as it returns. This can cause an interrupt storm that floods `dmesg` and makes the system unresponsive.
+4. **Why IRQ 41 is not hardcoded in the driver**: Hardware wiring belongs in the device tree, not in the C code. Linux parses `interrupts` from the DTB and translates it into a virtual IRQ number returned by `platform_get_irq()`. If `button_pio` were moved to line 3 of `f2h_irq0`, we would rebuild the FPGA design and change the DTS to `interrupts = <0 43 4>` (40 + 3), without modifying a single line of `button_counter.c`.
+5. **Why the final count is printed in `remove()` instead of `module_exit`**: A platform driver can manage multiple device instances, each with its own `struct button_counter_dev` and counter. `remove()` is called per device while its private data and mapped registers are still valid; `module_exit` only unregisters the driver itself (which triggers `remove()` for each bound device).
