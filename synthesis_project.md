@@ -110,22 +110,24 @@ After building the final Quartus bitstream (positive setup and hold slack on bot
 
 ### Gameplay and final result
 
-Once the initial version was running over HDMI on the board (Figure 2), we refined the visuals and rules for the final two-ball version (Figure 3).
+After the first HDMI playtest, we revised the visuals and split the game into two modes. DUO is a single-round, two-player match with two balls. SOLO adds a 45-second survival timer, cannons, falling bricks, and bonus bricks. In both modes, the speed meter counts paddle returns across all balls. Every third return raises the shared ball speed. The controls and scoring are described in the [game rules](README.md#game-rules).
 
-- The left encoder controls the cyan paddle at the bottom, and the right encoder controls the amber paddle at the top. Turning either knob starts the serve countdown.
-- Each round starts with two balls, one heading towards each player. Points go to the player whose color matches the ball. A regular brick is worth one point, a gold brick is worth two, and a purple shield takes two hits to break.
-- Missing either ball costs one of the player's three lives. A round ends when a player loses all lives or the brick field is cleared. If the players clear the field, the higher score wins the round. The result stays visible until either player turns a knob to continue. The first player to win two rounds wins the match.
-
-The final ARM build passed the automated checks for knob start and resume, color-based scoring, the 64-sprite limit, and 12,000 simulated frames. This sample from live play on the DE10-Nano shows movement on both encoders and zero missed frames.
+The final ARM build passed the automated checks for mode selection, scoring, hazards, the 64-sprite limit, and 12,000 simulated DUO frames. We captured the screenshots below from the board’s HDMI output. Each demo ran for 840 frames with zero missed frames.
 
 ```text
-frame=361681 score=5:7 paddles=512:704 motion=3555:2735 misses=0
+TP4 breakout demo
+frame=359815 score=7:5 paddles=928:965 motion=0:0 misses=0
+Rendered 840 frames, missed 0
+
+TP4 hard-mode demo
+hard frame=360655 score=3 lives=1 seconds=31 misses=0
+Rendered 840 frames, missed 0
 ```
 
-![VLC HDMI capture of the breakout game running on the DE10-Nano](assets/tp4/breakout-terminal-vlc.png)
+![HDMI capture of DUO with the cyan and amber paddles, two balls, and the shared brick field](assets/tp4/duo-hdmi.png)
 
-*Figure 2. Live HDMI capture of the earlier single-ball version during board testing.*
+*Figure 2. DUO on the DE10-Nano.*
 
-![Final two-ball game showing cyan and amber paddles, scores, life indicators and the brick field](assets/tp4/breakout-final.png)
+![HDMI capture of SOLO with its countdown, cannons, missiles, and falling bricks](assets/tp4/solo-hdmi.png)
 
-*Figure 3. Final two-ball layout rendered on the PC from the game's sprite table.*
+*Figure 3. SOLO on the DE10-Nano.*
